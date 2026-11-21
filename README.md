@@ -8,6 +8,11 @@ Originally built to connect mobile apps, PWAs, and local tools expecting an Olla
 
 ## Key Features
 
+- **Multi-Backend Load Balancing, Conversation Affinity & Failover:** Supports pooling multiple Strata / OpenAI-compatible peer nodes (e.g. `llama` + `alpaca`) via `STRATA_PEERS` or `--peers`:
+  - **Conversation Cache Affinity:** Hashes the root conversation prefix (`system` + initial `user` message) and pins multi-turn sessions to the same healthy backend so Strata's 8 GiB `--conversation-cache-mib` KV cache stays warm across follow-up turns.
+  - **Least-Connections Spillover:** When the primary node is busy serving an in-flight generation, concurrent independent requests automatically spill over to an idle healthy peer.
+  - **Zero-Downtime Failover:** Background health probing (`/v1/models` every 15s) plus instant per-request retry across peers on connection errors or HTTP 5xx responses.
+  - **Observability:** Exposes `/api/backends` (and `/health`) returning live health, latency, in-flight count, request/failover totals, and active affinity sessions, and sets `X-Strata-Backend` on responses.
 - **Full Streaming & Non-Streaming Translation:** Seamlessly bridges Server-Sent Events (SSE) from OpenAI backends into Ollama NDJSON streams (`/api/chat` and `/api/generate`).
 - **Chromium Private Network Access (PNA) Compliant:** Implements `Access-Control-Allow-Private-Network: true` and preflight handling. Prevents `TypeError: Failed to fetch` errors when secure WebViews, PWAs (`https://localhost`), or browser clients make requests to local network/loopback daemons.
 - **Thinking / Reasoning Passthrough:** Extracts reasoning tokens (`reasoning_content`) from models like Qwen 2.5/3 or DeepSeek-R1 and maps them into Ollama's `message.thinking` delta streams.
@@ -20,13 +25,12 @@ Originally built to connect mobile apps, PWAs, and local tools expecting an Olla
 ## Architecture
 
 ```
-[Mobile App / WebView / PWA / IDE]
-               │ (Ollama REST: /api/chat, /api/tags, etc.)
+[Mobile App / WebView / PWA / IDE / Agent]
+               │ (Ollama REST: /api/chat, /api/tags, or OpenAI /v1/*)
                ▼
      [ollama-strata-shim]  (:11434)
-               │ (OpenAI REST: /v1/chat/completions)
-               ▼
- [Strata / llama-server / vLLM] (:8081)
+        ├──► Primary Backend (e.g. http://127.0.0.1:8081)
+        └──► Peer Failover / Spillover (e.g. http://100.69.69.40:8081)
 ```
 
 ---
@@ -41,7 +45,7 @@ uv run --with fastapi --with "uvicorn[standard]" --with httpx shim.py
 ### Installation with `pip`
 ```bash
 pip install -e .
-ollama-strata-shim --host 0.0.0.0 --port 11434
+ollama-strata-shim --host 0.0.0.0 --port 11434 --peers http://127.0.0.1:8081,http://100.69.69.40:8081
 ```
 
 ---
@@ -54,7 +58,13 @@ All configuration options support environment variables with sensible defaults:
 | :--- | :--- | :--- | :--- |
 | `--host` | `SHIM_HOST` | `0.0.0.0` | IP/Interface to bind |
 | `--port` | `SHIM_PORT` | `11434` | Port to listen on (standard Ollama port) |
-| Backend URL | `STRATA_BASE_URL` | `http://127.0.0.1:8081` | URL of the OpenAI-compatible backend |
+| Primary URL | `STRATA_BASE_URL` | `http://127.0.0.1:8081` | Primary OpenAI-compatible backend URL |
+| `--peers` | `STRATA_PEERS` | *(empty)* | Comma-separated ordered list of backend URLs for load balancing & failover |
+| Health Interval | `SHIM_HEALTH_INTERVAL` | `15.0` | Seconds between background `/v1/models` health probes |
+| Affinity TTL | `SHIM_AFFINITY_TTL` | `3600.0` | Seconds to retain multi-turn conversation-to-backend affinity |
+
+Optional request header:
+- `X-Strata-Peer: <url-or-ip>` — Force a request to try a specific configured peer first.
 
 ---
 
@@ -67,14 +77,16 @@ To run automatically in the background across reboots:
    mkdir -p ~/.config/systemd/user
    cp systemd/ollama-strata-shim.service ~/.config/systemd/user/
    ```
-2. Enable and start:
+2. Optional: configure `STRATA_PEERS` (e.g. via `Environment="STRATA_PEERS=http://127.0.0.1:8081,http://100.69.69.40:8081"`).
+3. Enable and start:
    ```bash
    systemctl --user daemon-reload
    systemctl --user enable --now ollama-strata-shim.service
    ```
-3. Check status:
+4. Check status and backend pool health:
    ```bash
    systemctl --user status ollama-strata-shim.service
+   curl -s http://127.0.0.1:11434/api/backends | jq .
    ```
 
 ---

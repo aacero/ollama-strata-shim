@@ -1,10 +1,13 @@
 import unittest
 import json
 from shim import (
+    BackendPool,
+    parse_peer_urls,
     translate_options_to_openai,
     ollama_request_to_openai,
     openai_tool_calls_to_ollama,
 )
+
 
 class TestShimTranslations(unittest.TestCase):
     def test_translate_options(self):
@@ -141,6 +144,56 @@ class TestShimTranslations(unittest.TestCase):
         self.assertEqual(ollama_calls[0]["function"]["arguments"], {"path": "/home"})
         self.assertEqual(ollama_calls[0]["id"], "call_123")
         self.assertEqual(ollama_calls[1]["function"]["arguments"], {"_raw": "invalid{json"})
+
+    def test_parse_peer_urls(self):
+        urls = parse_peer_urls(
+            "http://127.0.0.1:8081/",
+            "http://127.0.0.1:8081, http://100.69.69.40:8081/",
+        )
+        self.assertEqual(urls, ["http://127.0.0.1:8081", "http://100.69.69.40:8081"])
+
+    def test_backend_pool_least_connections_and_affinity(self):
+        pool = BackendPool(["http://127.0.0.1:8081", "http://100.69.69.40:8081"])
+        msgs_a = [
+            {"role": "system", "content": "You are a helpful coding assistant."},
+            {"role": "user", "content": "Write a prime sieve in Python."},
+        ]
+        cands, key_a = pool.select_candidates(msgs_a)
+        self.assertIsNotNone(key_a)
+        self.assertEqual(cands[0].url, "http://127.0.0.1:8081")
+        self.assertEqual(cands[1].url, "http://100.69.69.40:8081")
+
+        # Simulate primary busy (in_flight=1), peer idle (in_flight=0): next independent request routes to peer
+        pool.nodes[0].in_flight = 1
+        msgs_b = [{"role": "user", "content": "Explain quicksort."}]
+        cands_b, key_b = pool.select_candidates(msgs_b)
+        self.assertEqual(cands_b[0].url, "http://100.69.69.40:8081")
+
+        # Bind conversation B to peer node and verify multi-turn follow-up sticks to peer for KV cache reuse
+        pool.record_affinity(key_b, pool.nodes[1])
+        pool.nodes[0].in_flight = 0
+        msgs_b_turn2 = [
+            {"role": "user", "content": "Explain quicksort."},
+            {"role": "assistant", "content": "Quicksort partitions an array..."},
+            {"role": "user", "content": "Now show it in Rust."},
+        ]
+        cands_b2, key_b2 = pool.select_candidates(msgs_b_turn2)
+        self.assertEqual(key_b, key_b2)
+        self.assertEqual(cands_b2[0].url, "http://100.69.69.40:8081")
+
+        # If peer becomes unhealthy, failover routes back to primary
+        pool.nodes[1].healthy = False
+        cands_b3, _ = pool.select_candidates(msgs_b_turn2)
+        self.assertEqual(cands_b3[0].url, "http://127.0.0.1:8081")
+
+    def test_backend_pool_explicit_prefer_peer(self):
+        pool = BackendPool(["http://127.0.0.1:8081", "http://100.69.69.40:8081"])
+        cands, _ = pool.select_candidates(
+            [{"role": "user", "content": "Hello"}],
+            prefer_peer="100.69.69.40",
+        )
+        self.assertEqual(cands[0].url, "http://100.69.69.40:8081")
+
 
 if __name__ == "__main__":
     unittest.main()

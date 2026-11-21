@@ -5,17 +5,19 @@ Translates Ollama REST endpoints (/api/tags, /api/version, /api/show, /api/chat,
 into Strata's OpenAI-compatible API (/v1/chat/completions, /v1/models).
 Supports CORS Private Network Access (PNA) for Android WebView / PWA / browser clients.
 Supports bi-directional tool calling for agents (Zed, Open WebUI, etc.) across streaming and non-streaming modes.
+Supports multi-backend load balancing, multi-turn conversation cache affinity, and automatic failover across Strix Halo peers (e.g. llama + alpaca).
 """
 
 import argparse
 import asyncio
 import datetime
+import hashlib
 import json
 import logging
 import os
 import sys
 import time
-from typing import Any, AsyncGenerator, Dict, List, Optional
+from typing import Any, AsyncGenerator, Dict, List, Optional, Tuple
 
 import httpx
 import uvicorn
@@ -31,7 +33,192 @@ logging.basicConfig(
 logger = logging.getLogger("ollama-shim")
 
 STRATA_BASE_URL = os.environ.get("STRATA_BASE_URL", "http://127.0.0.1:8081").rstrip("/")
+STRATA_PEERS_ENV = os.environ.get("STRATA_PEERS", "")
 DEFAULT_MODEL = "qwen3.8-flash-next-unsloth-ud-iq4_xs"
+HEALTH_CHECK_INTERVAL_S = float(os.environ.get("SHIM_HEALTH_INTERVAL", "15.0"))
+AFFINITY_TTL_S = float(os.environ.get("SHIM_AFFINITY_TTL", "3600.0"))
+MAX_AFFINITY_ENTRIES = 512
+
+
+def parse_peer_urls(base_url: str, peers_env: str) -> List[str]:
+    """Build deduplicated ordered list of backend URLs (primary first)."""
+    urls: List[str] = []
+    if peers_env.strip():
+        for raw in peers_env.split(","):
+            u = raw.strip().rstrip("/")
+            if u and u not in urls:
+                urls.append(u)
+    primary = base_url.strip().rstrip("/")
+    if primary and primary not in urls:
+        urls.insert(0, primary)
+    return urls or ["http://127.0.0.1:8081"]
+
+
+class BackendNode:
+    def __init__(self, url: str, is_primary: bool = False):
+        self.url = url.rstrip("/")
+        self.is_primary = is_primary
+        self.healthy: bool = True
+        self.in_flight: int = 0
+        self.total_requests: int = 0
+        self.total_errors: int = 0
+        self.total_failovers_to: int = 0
+        self.last_check_ts: float = 0.0
+        self.last_latency_ms: Optional[float] = None
+        self.last_error: Optional[str] = None
+
+    def to_dict(self) -> Dict[str, Any]:
+        return {
+            "url": self.url,
+            "is_primary": self.is_primary,
+            "healthy": self.healthy,
+            "in_flight": self.in_flight,
+            "total_requests": self.total_requests,
+            "total_errors": self.total_errors,
+            "total_failovers_to": self.total_failovers_to,
+            "last_latency_ms": round(self.last_latency_ms, 2) if self.last_latency_ms is not None else None,
+            "last_check_ts": self.last_check_ts,
+            "last_error": self.last_error,
+        }
+
+
+class BackendPool:
+    """Manages one or more Strata / OpenAI-compatible backends with conversation affinity, least-connections routing, and automatic failover."""
+
+    def __init__(self, urls: List[str], affinity_ttl_s: float = AFFINITY_TTL_S):
+        self.nodes: List[BackendNode] = [
+            BackendNode(u, is_primary=(i == 0)) for i, u in enumerate(urls)
+        ]
+        self.affinity_ttl_s = affinity_ttl_s
+        # signature -> (backend_url, timestamp)
+        self._affinity_map: Dict[str, Tuple[str, float]] = {}
+        self._rr_counter: int = 0
+
+    def configure_urls(self, urls: List[str]) -> None:
+        self.nodes = [BackendNode(u, is_primary=(i == 0)) for i, u in enumerate(urls)]
+        self._affinity_map.clear()
+        self._rr_counter = 0
+
+    def get_node(self, url: str) -> Optional[BackendNode]:
+        for n in self.nodes:
+            if n.url == url:
+                return n
+        return None
+
+    @staticmethod
+    def compute_conversation_key(messages: Optional[List[Dict[str, Any]]]) -> Optional[str]:
+        """Compute a stable hash from the conversation root (system + first user message) to preserve Strata's multi-turn KV cache."""
+        if not messages or not isinstance(messages, list):
+            return None
+        # Only use conversation affinity for multi-turn sessions (>1 message) or sessions with system+user context
+        parts: List[str] = []
+        user_seen = False
+        for msg in messages:
+            if not isinstance(msg, dict):
+                continue
+            role = msg.get("role", "")
+            content = msg.get("content") or ""
+            if not isinstance(content, str):
+                try:
+                    content = json.dumps(content, sort_keys=True)
+                except Exception:
+                    content = str(content)
+            if role == "system" and not user_seen:
+                parts.append(f"sys:{content[:1024]}")
+            elif role == "user" and not user_seen:
+                parts.append(f"usr:{content[:1024]}")
+                user_seen = True
+                break
+        if not user_seen:
+            return None
+        raw = "|".join(parts).encode("utf-8", "ignore")
+        return hashlib.sha256(raw).hexdigest()[:24]
+
+    def _prune_affinity(self, now: float) -> None:
+        expired = [k for k, (_, ts) in self._affinity_map.items() if now - ts > self.affinity_ttl_s]
+        for k in expired:
+            self._affinity_map.pop(k, None)
+        if len(self._affinity_map) > MAX_AFFINITY_ENTRIES:
+            oldest = sorted(self._affinity_map.items(), key=lambda kv: kv[1][1])[: len(self._affinity_map) - MAX_AFFINITY_ENTRIES]
+            for k, _ in oldest:
+                self._affinity_map.pop(k, None)
+
+    def select_candidates(
+        self,
+        messages: Optional[List[Dict[str, Any]]] = None,
+        prefer_peer: Optional[str] = None,
+    ) -> Tuple[List[BackendNode], Optional[str]]:
+        """
+        Return ordered list of candidate BackendNodes to try, plus optional conversation key.
+        Routing policy:
+          1. If prefer_peer header/param matches a configured node, try it first.
+          2. If a multi-turn conversation key already has an affinity binding to a healthy node
+             (and that node isn't overloaded while another healthy node is completely idle), use it.
+          3. Otherwise, among healthy nodes, choose the one with the fewest in_flight requests.
+             Ties at in_flight == 0 prefer the primary (local) node; ties at in_flight > 0 rotate round-robin.
+          4. Append any remaining nodes (healthy first, then unhealthy as last-resort retry).
+        """
+        now = time.time()
+        self._prune_affinity(now)
+        conv_key = self.compute_conversation_key(messages)
+        is_multi_turn = bool(messages and len(messages) > 2)
+
+        chosen_first: Optional[BackendNode] = None
+
+        if prefer_peer:
+            pref_clean = prefer_peer.strip().rstrip("/")
+            for n in self.nodes:
+                if n.url == pref_clean or pref_clean in n.url:
+                    chosen_first = n
+                    break
+
+        if chosen_first is None and conv_key and conv_key in self._affinity_map:
+            aff_url, _ = self._affinity_map[conv_key]
+            aff_node = self.get_node(aff_url)
+            if aff_node and aff_node.healthy:
+                # Keep affinity for multi-turn KV cache reuse unless aff_node is heavily queued and a peer is idle
+                idle_healthy_peers = [n for n in self.nodes if n.healthy and n.in_flight == 0 and n.url != aff_node.url]
+                if is_multi_turn or aff_node.in_flight == 0 or not idle_healthy_peers:
+                    chosen_first = aff_node
+
+        healthy_nodes = [n for n in self.nodes if n.healthy]
+        unhealthy_nodes = [n for n in self.nodes if not n.healthy]
+
+        if chosen_first is None:
+            pool = healthy_nodes if healthy_nodes else self.nodes
+            min_flight = min(n.in_flight for n in pool)
+            least_loaded = [n for n in pool if n.in_flight == min_flight]
+            if len(least_loaded) == 1:
+                chosen_first = least_loaded[0]
+            else:
+                # If all least-loaded nodes are idle (0 in flight), prefer local/primary for single interactive turn;
+                # if concurrent requests are in flight or round-robin requested, distribute across peers.
+                idx = self._rr_counter % len(least_loaded)
+                self._rr_counter += 1
+                chosen_first = least_loaded[idx]
+
+        ordered: List[BackendNode] = [chosen_first]
+        for n in healthy_nodes:
+            if n.url != chosen_first.url:
+                ordered.append(n)
+        for n in unhealthy_nodes:
+            if n.url != chosen_first.url:
+                ordered.append(n)
+
+        return ordered, conv_key
+
+    def record_affinity(self, conv_key: Optional[str], node: BackendNode) -> None:
+        if conv_key:
+            self._affinity_map[conv_key] = (node.url, time.time())
+
+    def status_dict(self) -> Dict[str, Any]:
+        return {
+            "backends": [n.to_dict() for n in self.nodes],
+            "active_affinity_sessions": len(self._affinity_map),
+        }
+
+
+backend_pool = BackendPool(parse_peer_urls(STRATA_BASE_URL, STRATA_PEERS_ENV))
 
 app = FastAPI(title="Ollama-to-Strata Shim")
 
@@ -76,11 +263,56 @@ async def add_pna_and_cors_headers(request: Request, call_next):
     return response
 
 
-http_client = httpx.AsyncClient(timeout=600.0)
+http_client = httpx.AsyncClient(timeout=httpx.Timeout(600.0, connect=5.0))
+_health_task: Optional[asyncio.Task] = None
+
+
+async def probe_backend(node: BackendNode) -> bool:
+    t0 = time.time()
+    try:
+        r = await http_client.get(f"{node.url}/v1/models", timeout=3.0)
+        node.last_check_ts = time.time()
+        if r.status_code == 200:
+            node.last_latency_ms = (time.time() - t0) * 1000.0
+            if not node.healthy:
+                logger.info(f"Backend recovered and marked healthy: {node.url} ({node.last_latency_ms:.1f} ms)")
+            node.healthy = True
+            node.last_error = None
+            return True
+        else:
+            node.healthy = False
+            node.last_error = f"HTTP {r.status_code}"
+            return False
+    except Exception as e:
+        node.last_check_ts = time.time()
+        if node.healthy:
+            logger.warning(f"Backend health check failed for {node.url}: {e}")
+        node.healthy = False
+        node.last_error = str(e)
+        return False
+
+
+async def health_check_loop():
+    while True:
+        try:
+            await asyncio.gather(*(probe_backend(n) for n in backend_pool.nodes))
+        except Exception as e:
+            logger.debug(f"Health loop error: {e}")
+        await asyncio.sleep(HEALTH_CHECK_INTERVAL_S)
+
+
+@app.on_event("startup")
+async def startup():
+    global _health_task
+    await asyncio.gather(*(probe_backend(n) for n in backend_pool.nodes))
+    _health_task = asyncio.create_task(health_check_loop())
 
 
 @app.on_event("shutdown")
 async def shutdown():
+    global _health_task
+    if _health_task:
+        _health_task.cancel()
     await http_client.aclose()
 
 
@@ -89,13 +321,18 @@ def now_iso() -> str:
 
 
 async def get_strata_models() -> List[str]:
-    try:
-        r = await http_client.get(f"{STRATA_BASE_URL}/v1/models")
-        if r.status_code == 200:
-            data = r.json()
-            return [m["id"] for m in data.get("data", [])]
-    except Exception as e:
-        logger.warning(f"Failed to fetch models from Strata: {e}")
+    candidates, _ = backend_pool.select_candidates()
+    for node in candidates:
+        try:
+            r = await http_client.get(f"{node.url}/v1/models", timeout=4.0)
+            if r.status_code == 200:
+                node.healthy = True
+                data = r.json()
+                return [m["id"] for m in data.get("data", [])]
+        except Exception as e:
+            node.healthy = False
+            node.last_error = str(e)
+            logger.warning(f"Failed to fetch models from Strata ({node.url}): {e}")
     return [DEFAULT_MODEL]
 
 
@@ -131,6 +368,12 @@ async def root_post(req: Request):
 @app.get("/api/version")
 async def api_version():
     return {"version": "0.4.0"}
+
+
+@app.get("/api/backends")
+@app.get("/health")
+async def api_backends():
+    return backend_pool.status_dict()
 
 
 @app.get("/api/tags")
@@ -332,26 +575,76 @@ def openai_tool_calls_to_ollama(oa_tool_calls: List[Dict[str, Any]]) -> List[Dic
     return ollama_calls
 
 
+async def post_with_failover(
+    path: str,
+    json_payload: Dict[str, Any],
+    candidates: List[BackendNode],
+    conv_key: Optional[str] = None,
+) -> Tuple[httpx.Response, BackendNode]:
+    """Execute a non-streaming POST across candidate nodes with in-flight tracking and automatic failover."""
+    last_exc: Optional[Exception] = None
+    last_resp: Optional[httpx.Response] = None
+
+    for attempt_idx, node in enumerate(candidates):
+        node.in_flight += 1
+        node.total_requests += 1
+        if attempt_idx > 0:
+            node.total_failovers_to += 1
+        try:
+            resp = await http_client.post(f"{node.url}/{path}", json=json_payload)
+            if resp.status_code < 500:
+                node.healthy = True
+                node.last_error = None
+                backend_pool.record_affinity(conv_key, node)
+                return resp, node
+            else:
+                node.total_errors += 1
+                node.last_error = f"HTTP {resp.status_code}"
+                last_resp = resp
+                logger.warning(f"Backend {node.url} returned {resp.status_code}, failing over if peer available...")
+        except Exception as e:
+            node.healthy = False
+            node.total_errors += 1
+            node.last_error = str(e)
+            last_exc = e
+            logger.warning(f"Backend {node.url} failed ({e}), failing over if peer available...")
+        finally:
+            node.in_flight = max(0, node.in_flight - 1)
+
+    if last_resp is not None:
+        return last_resp, candidates[-1]
+    raise last_exc or RuntimeError("No Strata backends available")
+
+
 @app.post("/api/chat")
 async def api_chat(req: Request):
     data = await req.json()
     model = data.get("model") or DEFAULT_MODEL
     stream = data.get("stream", True)
     openai_payload = ollama_request_to_openai(data)
+    prefer_peer = req.headers.get("x-strata-peer")
+    candidates, conv_key = backend_pool.select_candidates(
+        openai_payload.get("messages"), prefer_peer=prefer_peer
+    )
 
     t0 = time.time()
     num_tools = len(openai_payload.get("tools", []))
     logger.info(
-        f"POST /api/chat model={model} stream={stream} msgs={len(openai_payload.get('messages', []))} tools={num_tools}"
+        f"POST /api/chat model={model} stream={stream} msgs={len(openai_payload.get('messages', []))} "
+        f"tools={num_tools} target={candidates[0].url}"
     )
 
     if not stream:
-        resp = await http_client.post(
-            f"{STRATA_BASE_URL}/v1/chat/completions",
-            json=openai_payload,
+        resp, used_node = await post_with_failover(
+            "v1/chat/completions", openai_payload, candidates, conv_key=conv_key
         )
         if resp.status_code != 200:
-            return Response(content=resp.content, status_code=resp.status_code, media_type="application/json")
+            return Response(
+                content=resp.content,
+                status_code=resp.status_code,
+                media_type="application/json",
+                headers={"X-Strata-Backend": used_node.url},
+            )
         res_json = resp.json()
         choice = res_json.get("choices", [{}])[0]
         msg = choice.get("message", {})
@@ -375,9 +668,9 @@ async def api_chat(req: Request):
             ollama_resp["message"]["thinking"] = msg["reasoning_content"]
         if msg.get("tool_calls"):
             ollama_resp["message"]["tool_calls"] = openai_tool_calls_to_ollama(msg["tool_calls"])
-        return JSONResponse(ollama_resp)
+        return JSONResponse(ollama_resp, headers={"X-Strata-Backend": used_node.url})
 
-    # Streaming mode
+    # Streaming mode with connection-level failover before first chunk is emitted
     async def chat_stream_generator() -> AsyncGenerator[bytes, None]:
         total_prompt_tokens = 0
         total_completion_tokens = 0
@@ -410,68 +703,102 @@ async def api_chat(req: Request):
             }
             return json.dumps(item).encode("utf-8") + b"\n"
 
-        async with http_client.stream(
-            "POST",
-            f"{STRATA_BASE_URL}/v1/chat/completions",
-            json=openai_payload,
-        ) as r:
-            async for line in r.aiter_lines():
-                if not line or not line.startswith("data: "):
-                    continue
-                data_str = line[6:].strip()
-                if data_str == "[DONE]":
+        last_err: Optional[Exception] = None
+        for attempt_idx, node in enumerate(candidates):
+            node.in_flight += 1
+            node.total_requests += 1
+            if attempt_idx > 0:
+                node.total_failovers_to += 1
+            emitted_any = False
+            try:
+                async with http_client.stream(
+                    "POST",
+                    f"{node.url}/v1/chat/completions",
+                    json=openai_payload,
+                ) as r:
+                    if r.status_code >= 500 and attempt_idx < len(candidates) - 1:
+                        node.total_errors += 1
+                        node.last_error = f"HTTP {r.status_code}"
+                        logger.warning(f"Stream backend {node.url} returned {r.status_code}, failing over...")
+                        continue
+
+                    node.healthy = True
+                    node.last_error = None
+                    backend_pool.record_affinity(conv_key, node)
+
+                    async for line in r.aiter_lines():
+                        if not line or not line.startswith("data: "):
+                            continue
+                        data_str = line[6:].strip()
+                        if data_str == "[DONE]":
+                            break
+                        try:
+                            chunk = json.loads(data_str)
+                            choices = chunk.get("choices", [])
+                            choice = choices[0] if choices else {}
+                            delta = choice.get("delta", {})
+                            finish_reason = choice.get("finish_reason")
+                            usage = chunk.get("usage")
+                            if usage:
+                                total_prompt_tokens = usage.get("prompt_tokens", total_prompt_tokens)
+                                total_completion_tokens = usage.get("completion_tokens", total_completion_tokens)
+
+                            content_delta = delta.get("content")
+                            reasoning_delta = delta.get("reasoning_content")
+
+                            if content_delta or reasoning_delta:
+                                item = {
+                                    "model": model,
+                                    "created_at": now_iso(),
+                                    "message": {
+                                        "role": "assistant",
+                                        "content": content_delta or "",
+                                    },
+                                    "done": False,
+                                }
+                                if reasoning_delta:
+                                    item["message"]["thinking"] = reasoning_delta
+                                emitted_any = True
+                                yield json.dumps(item).encode("utf-8") + b"\n"
+
+                            for tc_delta in delta.get("tool_calls", []):
+                                idx = tc_delta.get("index", 0)
+                                entry = accumulated_calls.setdefault(idx, {"id": "", "name": "", "arguments": ""})
+                                if tc_delta.get("id"):
+                                    entry["id"] = tc_delta["id"]
+                                fn_delta = tc_delta.get("function", {})
+                                if fn_delta.get("name"):
+                                    entry["name"] += fn_delta["name"]
+                                if fn_delta.get("arguments"):
+                                    entry["arguments"] += fn_delta["arguments"]
+
+                            if finish_reason in ("tool_calls", "stop"):
+                                flushed = flush_tool_calls()
+                                if flushed:
+                                    emitted_any = True
+                                    yield flushed
+
+                        except Exception as e:
+                            logger.debug(f"Chunk decode error: {e}")
+
+                    # Stream completed cleanly on this node
                     break
-                try:
-                    chunk = json.loads(data_str)
-                    choices = chunk.get("choices", [])
-                    choice = choices[0] if choices else {}
-                    delta = choice.get("delta", {})
-                    finish_reason = choice.get("finish_reason")
-                    usage = chunk.get("usage")
-                    if usage:
-                        total_prompt_tokens = usage.get("prompt_tokens", total_prompt_tokens)
-                        total_completion_tokens = usage.get("completion_tokens", total_completion_tokens)
 
-                    content_delta = delta.get("content")
-                    reasoning_delta = delta.get("reasoning_content")
+            except Exception as e:
+                node.healthy = False
+                node.total_errors += 1
+                node.last_error = str(e)
+                last_err = e
+                if not emitted_any and attempt_idx < len(candidates) - 1:
+                    logger.warning(f"Stream connect failed on {node.url} ({e}), failing over to next peer...")
+                    continue
+                raise
+            finally:
+                node.in_flight = max(0, node.in_flight - 1)
+        else:
+            if last_err:
+                raise last_err
 
-                    # Handle streaming content or reasoning deltas
-                    if content_delta or reasoning_delta:
-                        item = {
-                            "model": model,
-                            "created_at": now_iso(),
-                            "message": {
-                                "role": "assistant",
-                                "content": content_delta or "",
-                            },
-                            "done": False,
-                        }
-                        if reasoning_delta:
-                            item["message"]["thinking"] = reasoning_delta
-                        yield json.dumps(item).encode("utf-8") + b"\n"
-
-                    # Handle streaming tool call deltas
-                    for tc_delta in delta.get("tool_calls", []):
-                        idx = tc_delta.get("index", 0)
-                        entry = accumulated_calls.setdefault(idx, {"id": "", "name": "", "arguments": ""})
-                        if tc_delta.get("id"):
-                            entry["id"] = tc_delta["id"]
-                        fn_delta = tc_delta.get("function", {})
-                        if fn_delta.get("name"):
-                            entry["name"] += fn_delta["name"]
-                        if fn_delta.get("arguments"):
-                            entry["arguments"] += fn_delta["arguments"]
-
-                    # If finish_reason indicates tool_calls or stop, flush accumulated tool calls
-                    if finish_reason in ("tool_calls", "stop"):
-                        flushed = flush_tool_calls()
-                        if flushed:
-                            yield flushed
-
-                except Exception as e:
-                    logger.debug(f"Chunk decode error: {e}")
-
-        # Flush any remaining accumulated calls if not yet flushed
         flushed = flush_tool_calls()
         if flushed:
             yield flushed
@@ -492,7 +819,11 @@ async def api_chat(req: Request):
         }
         yield json.dumps(final_item).encode("utf-8") + b"\n"
 
-    return StreamingResponse(chat_stream_generator(), media_type="application/x-ndjson")
+    return StreamingResponse(
+        chat_stream_generator(),
+        media_type="application/x-ndjson",
+        headers={"X-Strata-Backend": candidates[0].url},
+    )
 
 
 @app.post("/api/generate")
@@ -516,16 +847,25 @@ async def api_generate(req: Request):
         **translate_options_to_openai(options),
     }
 
+    prefer_peer = req.headers.get("x-strata-peer")
+    candidates, conv_key = backend_pool.select_candidates(messages, prefer_peer=prefer_peer)
+
     t0 = time.time()
-    logger.info(f"POST /api/generate model={model} stream={stream} prompt_len={len(prompt)}")
+    logger.info(
+        f"POST /api/generate model={model} stream={stream} prompt_len={len(prompt)} target={candidates[0].url}"
+    )
 
     if not stream:
-        resp = await http_client.post(
-            f"{STRATA_BASE_URL}/v1/chat/completions",
-            json=openai_payload,
+        resp, used_node = await post_with_failover(
+            "v1/chat/completions", openai_payload, candidates, conv_key=conv_key
         )
         if resp.status_code != 200:
-            return Response(content=resp.content, status_code=resp.status_code, media_type="application/json")
+            return Response(
+                content=resp.content,
+                status_code=resp.status_code,
+                media_type="application/json",
+                headers={"X-Strata-Backend": used_node.url},
+            )
         res_json = resp.json()
         choice = res_json.get("choices", [{}])[0]
         msg = choice.get("message", {})
@@ -544,47 +884,84 @@ async def api_generate(req: Request):
         }
         if msg.get("reasoning_content"):
             ollama_resp["thinking"] = msg["reasoning_content"]
-        return JSONResponse(ollama_resp)
+        return JSONResponse(ollama_resp, headers={"X-Strata-Backend": used_node.url})
 
-    # Streaming mode
+    # Streaming mode with connection-level failover
     async def gen_stream_generator() -> AsyncGenerator[bytes, None]:
         total_prompt_tokens = 0
         total_completion_tokens = 0
-        async with http_client.stream(
-            "POST",
-            f"{STRATA_BASE_URL}/v1/chat/completions",
-            json=openai_payload,
-        ) as r:
-            async for line in r.aiter_lines():
-                if not line or not line.startswith("data: "):
-                    continue
-                data_str = line[6:].strip()
-                if data_str == "[DONE]":
+        last_err: Optional[Exception] = None
+
+        for attempt_idx, node in enumerate(candidates):
+            node.in_flight += 1
+            node.total_requests += 1
+            if attempt_idx > 0:
+                node.total_failovers_to += 1
+            emitted_any = False
+            try:
+                async with http_client.stream(
+                    "POST",
+                    f"{node.url}/v1/chat/completions",
+                    json=openai_payload,
+                ) as r:
+                    if r.status_code >= 500 and attempt_idx < len(candidates) - 1:
+                        node.total_errors += 1
+                        node.last_error = f"HTTP {r.status_code}"
+                        logger.warning(f"Stream backend {node.url} returned {r.status_code}, failing over...")
+                        continue
+
+                    node.healthy = True
+                    node.last_error = None
+                    backend_pool.record_affinity(conv_key, node)
+
+                    async for line in r.aiter_lines():
+                        if not line or not line.startswith("data: "):
+                            continue
+                        data_str = line[6:].strip()
+                        if data_str == "[DONE]":
+                            break
+                        try:
+                            chunk = json.loads(data_str)
+                            choice = chunk.get("choices", [{}])[0]
+                            delta = choice.get("delta", {})
+                            usage = chunk.get("usage")
+                            if usage:
+                                total_prompt_tokens = usage.get("prompt_tokens", total_prompt_tokens)
+                                total_completion_tokens = usage.get("completion_tokens", total_completion_tokens)
+
+                            content_delta = delta.get("content")
+                            reasoning_delta = delta.get("reasoning_content")
+
+                            if content_delta or reasoning_delta:
+                                item = {
+                                    "model": model,
+                                    "created_at": now_iso(),
+                                    "response": content_delta or "",
+                                    "done": False,
+                                }
+                                if reasoning_delta:
+                                    item["thinking"] = reasoning_delta
+                                emitted_any = True
+                                yield json.dumps(item).encode("utf-8") + b"\n"
+                        except Exception as e:
+                            logger.debug(f"Chunk decode error: {e}")
+
                     break
-                try:
-                    chunk = json.loads(data_str)
-                    choice = chunk.get("choices", [{}])[0]
-                    delta = choice.get("delta", {})
-                    usage = chunk.get("usage")
-                    if usage:
-                        total_prompt_tokens = usage.get("prompt_tokens", total_prompt_tokens)
-                        total_completion_tokens = usage.get("completion_tokens", total_completion_tokens)
 
-                    content_delta = delta.get("content")
-                    reasoning_delta = delta.get("reasoning_content")
-
-                    if content_delta or reasoning_delta:
-                        item = {
-                            "model": model,
-                            "created_at": now_iso(),
-                            "response": content_delta or "",
-                            "done": False,
-                        }
-                        if reasoning_delta:
-                            item["thinking"] = reasoning_delta
-                        yield json.dumps(item).encode("utf-8") + b"\n"
-                except Exception as e:
-                    logger.debug(f"Chunk decode error: {e}")
+            except Exception as e:
+                node.healthy = False
+                node.total_errors += 1
+                node.last_error = str(e)
+                last_err = e
+                if not emitted_any and attempt_idx < len(candidates) - 1:
+                    logger.warning(f"Stream connect failed on {node.url} ({e}), failing over to next peer...")
+                    continue
+                raise
+            finally:
+                node.in_flight = max(0, node.in_flight - 1)
+        else:
+            if last_err:
+                raise last_err
 
         duration_ns = int((time.time() - t0) * 1e9)
         final_item = {
@@ -599,7 +976,11 @@ async def api_generate(req: Request):
         }
         yield json.dumps(final_item).encode("utf-8") + b"\n"
 
-    return StreamingResponse(gen_stream_generator(), media_type="application/x-ndjson")
+    return StreamingResponse(
+        gen_stream_generator(),
+        media_type="application/x-ndjson",
+        headers={"X-Strata-Backend": candidates[0].url},
+    )
 
 
 # Common endpoint aliases for clients querying root-level routes
@@ -620,42 +1001,137 @@ async def passthrough_v1(req: Request, path: str):
 
 
 async def passthrough_to_strata(method: str, path: str, req: Optional[Request] = None):
-    url = f"{STRATA_BASE_URL}/{path}"
     headers = dict(req.headers) if req else {}
     headers.pop("host", None)
+    prefer_peer = headers.pop("x-strata-peer", None)
     content = (await req.body()) if req else b""
     params = req.query_params if req else {}
 
-    # Strata streaming support for direct /v1/chat/completions requests
-    if method == "POST" and "stream" in content.decode("utf-8", "ignore"):
+    messages: Optional[List[Dict[str, Any]]] = None
+    body_json: Optional[Dict[str, Any]] = None
+    if method == "POST" and content:
         try:
             body_json = json.loads(content)
-            if body_json.get("stream"):
-                async def sse_generator():
-                    async with http_client.stream(method, url, headers=headers, json=body_json, params=params) as r:
-                        async for chunk in r.aiter_raw():
-                            yield chunk
-                return StreamingResponse(sse_generator(), media_type="text/event-stream")
+            if isinstance(body_json, dict):
+                messages = body_json.get("messages")
         except Exception:
-            pass
+            body_json = None
 
-    resp = await http_client.request(
-        method,
-        url,
-        headers=headers,
-        content=content,
-        params=params,
-    )
-    return Response(content=resp.content, status_code=resp.status_code, media_type=resp.headers.get("content-type"))
+    candidates, conv_key = backend_pool.select_candidates(messages, prefer_peer=prefer_peer)
+
+    # Strata streaming support for direct /v1/chat/completions requests
+    if method == "POST" and isinstance(body_json, dict) and body_json.get("stream"):
+        async def sse_generator():
+            last_err: Optional[Exception] = None
+            for attempt_idx, node in enumerate(candidates):
+                node.in_flight += 1
+                node.total_requests += 1
+                if attempt_idx > 0:
+                    node.total_failovers_to += 1
+                emitted_any = False
+                try:
+                    async with http_client.stream(
+                        method, f"{node.url}/{path}", headers=headers, json=body_json, params=params
+                    ) as r:
+                        if r.status_code >= 500 and attempt_idx < len(candidates) - 1:
+                            node.total_errors += 1
+                            node.last_error = f"HTTP {r.status_code}"
+                            logger.warning(f"SSE backend {node.url} returned {r.status_code}, failing over...")
+                            continue
+                        node.healthy = True
+                        node.last_error = None
+                        backend_pool.record_affinity(conv_key, node)
+                        async for chunk in r.aiter_raw():
+                            emitted_any = True
+                            yield chunk
+                        break
+                except Exception as e:
+                    node.healthy = False
+                    node.total_errors += 1
+                    node.last_error = str(e)
+                    last_err = e
+                    if not emitted_any and attempt_idx < len(candidates) - 1:
+                        logger.warning(f"SSE connect failed on {node.url} ({e}), failing over...")
+                        continue
+                    raise
+                finally:
+                    node.in_flight = max(0, node.in_flight - 1)
+            else:
+                if last_err:
+                    raise last_err
+
+        return StreamingResponse(
+            sse_generator(),
+            media_type="text/event-stream",
+            headers={"X-Strata-Backend": candidates[0].url},
+        )
+
+    last_exc: Optional[Exception] = None
+    last_resp: Optional[httpx.Response] = None
+    used_node = candidates[0]
+    for attempt_idx, node in enumerate(candidates):
+        node.in_flight += 1
+        node.total_requests += 1
+        if attempt_idx > 0:
+            node.total_failovers_to += 1
+        try:
+            resp = await http_client.request(
+                method,
+                f"{node.url}/{path}",
+                headers=headers,
+                content=content,
+                params=params,
+            )
+            used_node = node
+            if resp.status_code < 500:
+                node.healthy = True
+                node.last_error = None
+                backend_pool.record_affinity(conv_key, node)
+                return Response(
+                    content=resp.content,
+                    status_code=resp.status_code,
+                    media_type=resp.headers.get("content-type"),
+                    headers={"X-Strata-Backend": node.url},
+                )
+            else:
+                node.total_errors += 1
+                node.last_error = f"HTTP {resp.status_code}"
+                last_resp = resp
+                logger.warning(f"Passthrough backend {node.url} returned {resp.status_code}, failing over...")
+        except Exception as e:
+            node.healthy = False
+            node.total_errors += 1
+            node.last_error = str(e)
+            last_exc = e
+            logger.warning(f"Passthrough backend {node.url} failed ({e}), failing over...")
+        finally:
+            node.in_flight = max(0, node.in_flight - 1)
+
+    if last_resp is not None:
+        return Response(
+            content=last_resp.content,
+            status_code=last_resp.status_code,
+            media_type=last_resp.headers.get("content-type"),
+            headers={"X-Strata-Backend": used_node.url},
+        )
+    raise last_exc or RuntimeError("No Strata backends available")
 
 
 def main():
     parser = argparse.ArgumentParser(description="Ollama-to-Strata API Shim")
     parser.add_argument("--host", default=os.environ.get("SHIM_HOST", "0.0.0.0"), help="Host to bind (default: 0.0.0.0)")
     parser.add_argument("--port", type=int, default=int(os.environ.get("SHIM_PORT", 11434)), help="Port to bind (default: 11434)")
+    parser.add_argument(
+        "--peers",
+        default=os.environ.get("STRATA_PEERS", ""),
+        help="Comma-separated list of Strata backend URLs (e.g. http://127.0.0.1:8081,http://100.69.69.40:8081)",
+    )
     args = parser.parse_args()
 
-    logger.info(f"Starting Ollama Shim on {args.host}:{args.port} -> Strata at {STRATA_BASE_URL}")
+    peer_urls = parse_peer_urls(STRATA_BASE_URL, args.peers)
+    backend_pool.configure_urls(peer_urls)
+
+    logger.info(f"Starting Ollama Shim on {args.host}:{args.port} -> Strata backends: {', '.join(peer_urls)}")
     uvicorn.run(app, host=args.host, port=args.port, log_level="info")
 
 
