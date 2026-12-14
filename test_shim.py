@@ -1,8 +1,18 @@
 import unittest
 import json
+from unittest.mock import patch
+import httpx
+from fastapi.testclient import TestClient
 from shim import (
+    BackendNode,
     BackendPool,
+    HEALTH_CHECK_TIMEOUT_S,
+    app,
+    backend_pool,
+    format_exc,
+    optimize_openai_passthrough_payload,
     parse_peer_urls,
+    probe_backend,
     translate_options_to_openai,
     ollama_request_to_openai,
     openai_tool_calls_to_ollama,
@@ -193,6 +203,91 @@ class TestShimTranslations(unittest.TestCase):
             prefer_peer="100.69.69.40",
         )
         self.assertEqual(cands[0].url, "http://100.69.69.40:8081")
+
+    def test_optimize_openai_passthrough_payload(self):
+        sys_prompt = "You are an email analyzer. " * 20
+        payload = {
+            "model": "qwen3.8-flash-next-unsloth-ud-iq4_xs",
+            "messages": [
+                {"role": "system", "content": sys_prompt},
+                {"role": "user", "content": "Subject: Invoice #123"},
+            ],
+            "response_format": {"type": "json_schema", "json_schema": {"name": "email", "schema": {"type": "object"}}},
+            "max_tokens": 3072,
+        }
+        changed = optimize_openai_passthrough_payload(payload)
+        self.assertTrue(changed)
+        self.assertEqual(payload["reasoning_effort"], "none")
+        self.assertEqual(payload["strata_prefix"], {"messages": 1})
+
+        # Shared system prefix affinity key matches across different user emails
+        key1 = BackendPool.compute_conversation_key(payload["messages"])
+        key2 = BackendPool.compute_conversation_key([
+            {"role": "system", "content": sys_prompt},
+            {"role": "user", "content": "Subject: Newsletter #456"},
+        ])
+        self.assertEqual(key1, key2)
+
+    def test_passthrough_returns_502_when_all_backends_fail(self):
+        dead_pool = BackendPool(["http://127.0.0.1:1", "http://127.0.0.1:2"])
+
+        def fail_request(*args, **kwargs):
+            raise httpx.ConnectError("All connection attempts failed")
+
+        with patch("shim.backend_pool", dead_pool), patch("shim.http_client.request", side_effect=fail_request):
+            with TestClient(app, raise_server_exceptions=True) as client:
+                resp = client.post(
+                    "/v1/chat/completions",
+                    json={"model": "test", "messages": [{"role": "user", "content": "hi"}], "stream": False},
+                )
+        self.assertEqual(resp.status_code, 502)
+        body = resp.json()
+        self.assertEqual(body["error"]["type"], "bad_gateway")
+        self.assertIn("All inference backends unavailable", body["error"]["message"])
+
+    def test_passthrough_stream_emits_error_event_when_all_backends_fail(self):
+        dead_pool = BackendPool(["http://127.0.0.1:1"])
+
+        class _FailStream:
+            async def __aenter__(self):
+                raise httpx.ConnectError("All connection attempts failed")
+
+            async def __aexit__(self, *args):
+                return False
+
+        with patch("shim.backend_pool", dead_pool), patch("shim.http_client.stream", return_value=_FailStream()):
+            with TestClient(app, raise_server_exceptions=True) as client:
+                resp = client.post(
+                    "/v1/chat/completions",
+                    json={"model": "test", "messages": [{"role": "user", "content": "hi"}], "stream": True},
+                )
+        self.assertEqual(resp.status_code, 200)
+        self.assertIn("bad_gateway", resp.text)
+        self.assertIn("data: [DONE]", resp.text)
+
+    def test_format_exc_falls_back_to_type_name_for_empty_message(self):
+        self.assertEqual(format_exc(httpx.ReadTimeout("")), "ReadTimeout")
+        self.assertEqual(format_exc(httpx.ConnectError("All connection attempts failed")), "All connection attempts failed")
+
+    def test_probe_backend_uses_configured_timeout_and_logs_empty_timeout_type(self):
+        import asyncio
+
+        node = BackendNode("http://100.69.69.40:8081")
+        captured_timeouts = []
+
+        async def fail_timeout(*args, **kwargs):
+            captured_timeouts.append(kwargs.get("timeout"))
+            raise httpx.ReadTimeout("")
+
+        with patch("shim.http_client.get", side_effect=fail_timeout), self.assertLogs("ollama-shim", level="WARNING") as cm:
+            ok = asyncio.run(probe_backend(node))
+
+        self.assertFalse(ok)
+        self.assertFalse(node.healthy)
+        self.assertEqual(captured_timeouts, [HEALTH_CHECK_TIMEOUT_S])
+        self.assertGreaterEqual(HEALTH_CHECK_TIMEOUT_S, 5.0)
+        self.assertEqual(node.last_error, "ReadTimeout")
+        self.assertTrue(any("ReadTimeout" in msg for msg in cm.output))
 
 
 if __name__ == "__main__":

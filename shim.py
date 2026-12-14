@@ -21,7 +21,7 @@ from typing import Any, AsyncGenerator, Dict, List, Optional, Tuple
 
 import httpx
 import uvicorn
-from fastapi import FastAPI, Request, Response
+from fastapi import FastAPI, HTTPException, Request, Response
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse, PlainTextResponse, StreamingResponse
 
@@ -34,10 +34,17 @@ logger = logging.getLogger("ollama-shim")
 
 STRATA_BASE_URL = os.environ.get("STRATA_BASE_URL", "http://127.0.0.1:8081").rstrip("/")
 STRATA_PEERS_ENV = os.environ.get("STRATA_PEERS", "")
-DEFAULT_MODEL = "qwen3.8-flash-next-unsloth-ud-iq4_xs"
+DEFAULT_MODEL = os.environ.get("DEFAULT_MODEL", "qwen4-35b-a3b-uncensored-ad-q6_k")
 HEALTH_CHECK_INTERVAL_S = float(os.environ.get("SHIM_HEALTH_INTERVAL", "15.0"))
+HEALTH_CHECK_TIMEOUT_S = float(os.environ.get("SHIM_HEALTH_TIMEOUT", "5.0"))
 AFFINITY_TTL_S = float(os.environ.get("SHIM_AFFINITY_TTL", "3600.0"))
 MAX_AFFINITY_ENTRIES = 512
+
+
+def format_exc(exc: BaseException) -> str:
+    """Return a non-empty error description, falling back to exception class name."""
+    msg = str(exc).strip()
+    return msg if msg else type(exc).__name__
 
 
 def parse_peer_urls(base_url: str, peers_env: str) -> List[str]:
@@ -112,6 +119,7 @@ class BackendPool:
             return None
         # Only use conversation affinity for multi-turn sessions (>1 message) or sessions with system+user context
         parts: List[str] = []
+        sys_len = 0
         user_seen = False
         for msg in messages:
             if not isinstance(msg, dict):
@@ -124,9 +132,14 @@ class BackendPool:
                 except Exception:
                     content = str(content)
             if role == "system" and not user_seen:
+                sys_len = len(content)
                 parts.append(f"sys:{content[:1024]}")
             elif role == "user" and not user_seen:
-                parts.append(f"usr:{content[:1024]}")
+                # For single-turn [system, user] calls with a large shared system prompt (>= 256 chars),
+                # key affinity on the shared system prompt so sequential calls reuse the pinned prefix cache
+                # while concurrent calls automatically spill over to idle peers.
+                if not (len(messages) == 2 and sys_len >= 256):
+                    parts.append(f"usr:{content[:1024]}")
                 user_seen = True
                 break
         if not user_seen:
@@ -190,9 +203,10 @@ class BackendPool:
             least_loaded = [n for n in pool if n.in_flight == min_flight]
             if len(least_loaded) == 1:
                 chosen_first = least_loaded[0]
+            elif min_flight == 0 and any(n.is_primary for n in least_loaded):
+                chosen_first = next(n for n in least_loaded if n.is_primary)
             else:
-                # If all least-loaded nodes are idle (0 in flight), prefer local/primary for single interactive turn;
-                # if concurrent requests are in flight or round-robin requested, distribute across peers.
+                # If concurrent requests are in flight across all nodes, rotate round-robin across least-loaded peers.
                 idx = self._rr_counter % len(least_loaded)
                 self._rr_counter += 1
                 chosen_first = least_loaded[idx]
@@ -270,7 +284,7 @@ _health_task: Optional[asyncio.Task] = None
 async def probe_backend(node: BackendNode) -> bool:
     t0 = time.time()
     try:
-        r = await http_client.get(f"{node.url}/v1/models", timeout=3.0)
+        r = await http_client.get(f"{node.url}/v1/models", timeout=HEALTH_CHECK_TIMEOUT_S)
         node.last_check_ts = time.time()
         if r.status_code == 200:
             node.last_latency_ms = (time.time() - t0) * 1000.0
@@ -285,10 +299,11 @@ async def probe_backend(node: BackendNode) -> bool:
             return False
     except Exception as e:
         node.last_check_ts = time.time()
+        err_msg = format_exc(e)
         if node.healthy:
-            logger.warning(f"Backend health check failed for {node.url}: {e}")
+            logger.warning(f"Backend health check failed for {node.url}: {err_msg}")
         node.healthy = False
-        node.last_error = str(e)
+        node.last_error = err_msg
         return False
 
 
@@ -324,15 +339,16 @@ async def get_strata_models() -> List[str]:
     candidates, _ = backend_pool.select_candidates()
     for node in candidates:
         try:
-            r = await http_client.get(f"{node.url}/v1/models", timeout=4.0)
+            r = await http_client.get(f"{node.url}/v1/models", timeout=HEALTH_CHECK_TIMEOUT_S)
             if r.status_code == 200:
                 node.healthy = True
                 data = r.json()
                 return [m["id"] for m in data.get("data", [])]
         except Exception as e:
+            err_msg = format_exc(e)
             node.healthy = False
-            node.last_error = str(e)
-            logger.warning(f"Failed to fetch models from Strata ({node.url}): {e}")
+            node.last_error = err_msg
+            logger.warning(f"Failed to fetch models from Strata ({node.url}): {err_msg}")
     return [DEFAULT_MODEL]
 
 
@@ -341,15 +357,15 @@ def build_model_entry(name: str) -> Dict[str, Any]:
         "name": name,
         "model": name,
         "modified_at": now_iso(),
-        "size": 55430000000,
-        "digest": "qwen38flashnext",
+        "size": 54131170816,
+        "digest": "qwen4adq6k",
         "details": {
             "parent_model": "",
             "format": "gguf",
             "family": "qwen2",
             "families": ["qwen2"],
-            "parameter_size": "125B",
-            "quantization_level": "UD-IQ4_XS",
+            "parameter_size": "35B-A3B",
+            "quantization_level": "Q6_K",
         },
     }
 
@@ -399,7 +415,7 @@ async def api_ps():
     for m in active_models:
         entry = build_model_entry(f"{m}:latest")
         entry["expires_at"] = "2099-01-01T00:00:00Z"
-        entry["size_vram"] = 55430000000
+        entry["size_vram"] = 54131170816
         res.append(entry)
     return {"models": res}
 
@@ -423,10 +439,10 @@ async def api_show(req: Request):
             "format": "gguf",
             "family": "qwen2",
             "families": ["qwen2"],
-            "parameter_size": "125B",
-            "quantization_level": "UD-IQ4_XS",
+            "parameter_size": "35B-A3B",
+            "quantization_level": "Q6_K",
         },
-        "capabilities": ["tools", "thinking"],
+        "capabilities": ["tools", "thinking", "vision"],
     }
 
 
@@ -603,17 +619,21 @@ async def post_with_failover(
                 last_resp = resp
                 logger.warning(f"Backend {node.url} returned {resp.status_code}, failing over if peer available...")
         except Exception as e:
+            err_msg = format_exc(e)
             node.healthy = False
             node.total_errors += 1
-            node.last_error = str(e)
+            node.last_error = err_msg
             last_exc = e
-            logger.warning(f"Backend {node.url} failed ({e}), failing over if peer available...")
+            logger.warning(f"Backend {node.url} failed ({err_msg}), failing over if peer available...")
         finally:
             node.in_flight = max(0, node.in_flight - 1)
 
     if last_resp is not None:
         return last_resp, candidates[-1]
-    raise last_exc or RuntimeError("No Strata backends available")
+    raise HTTPException(
+        status_code=502,
+        detail=f"All inference backends unavailable: {format_exc(last_exc) if last_exc else 'no backends configured'}",
+    )
 
 
 @app.post("/api/chat")
@@ -785,19 +805,25 @@ async def api_chat(req: Request):
                     break
 
             except Exception as e:
+                err_msg = format_exc(e)
                 node.healthy = False
                 node.total_errors += 1
-                node.last_error = str(e)
+                node.last_error = err_msg
                 last_err = e
                 if not emitted_any and attempt_idx < len(candidates) - 1:
-                    logger.warning(f"Stream connect failed on {node.url} ({e}), failing over to next peer...")
+                    logger.warning(f"Stream connect failed on {node.url} ({err_msg}), failing over to next peer...")
                     continue
-                raise
+                logger.error(f"Stream error on {node.url}: {err_msg}")
+                yield (json.dumps({"error": err_msg, "done": True}) + "\n").encode("utf-8")
+                return
             finally:
                 node.in_flight = max(0, node.in_flight - 1)
         else:
             if last_err:
-                raise last_err
+                err_msg = format_exc(last_err)
+                logger.error(f"All chat stream backends failed: {err_msg}")
+                yield (json.dumps({"error": err_msg, "done": True}) + "\n").encode("utf-8")
+                return
 
         flushed = flush_tool_calls()
         if flushed:
@@ -949,19 +975,25 @@ async def api_generate(req: Request):
                     break
 
             except Exception as e:
+                err_msg = format_exc(e)
                 node.healthy = False
                 node.total_errors += 1
-                node.last_error = str(e)
+                node.last_error = err_msg
                 last_err = e
                 if not emitted_any and attempt_idx < len(candidates) - 1:
-                    logger.warning(f"Stream connect failed on {node.url} ({e}), failing over to next peer...")
+                    logger.warning(f"Stream connect failed on {node.url} ({err_msg}), failing over to next peer...")
                     continue
-                raise
+                logger.error(f"Generate stream error on {node.url}: {err_msg}")
+                yield (json.dumps({"error": err_msg, "done": True}) + "\n").encode("utf-8")
+                return
             finally:
                 node.in_flight = max(0, node.in_flight - 1)
         else:
             if last_err:
-                raise last_err
+                err_msg = format_exc(last_err)
+                logger.error(f"All generate stream backends failed: {err_msg}")
+                yield (json.dumps({"error": err_msg, "done": True}) + "\n").encode("utf-8")
+                return
 
         duration_ns = int((time.time() - t0) * 1e9)
         final_item = {
@@ -1000,6 +1032,48 @@ async def passthrough_v1(req: Request, path: str):
     return await passthrough_to_strata(req.method, f"v1/{path}", req)
 
 
+def optimize_openai_passthrough_payload(body_json: Dict[str, Any]) -> bool:
+    """
+    Optimize OpenAI /v1/chat/completions requests for Strata when not explicitly set by the client:
+      1. Structured output requests (response_format json_schema/json_object) without explicit reasoning
+         controls default to reasoning_effort='none' to avoid burning thousands of thinking tokens on
+         short JSON classification/extraction tasks.
+      2. Single-turn [system, user] requests with a shared system prompt (>= 256 chars) automatically
+         set strata_prefix={'messages': 1} so Strata pins and reuses the system prompt KV cache across
+         independent calls without polluting or spilling the conversation cache.
+    """
+    if not isinstance(body_json, dict):
+        return False
+    modified = False
+
+    resp_fmt = body_json.get("response_format")
+    if isinstance(resp_fmt, dict) and resp_fmt.get("type") in ("json_schema", "json_object"):
+        if (
+            "reasoning_effort" not in body_json
+            and "reasoning" not in body_json
+            and "chat_template_kwargs" not in body_json
+        ):
+            body_json["reasoning_effort"] = "none"
+            modified = True
+
+    messages = body_json.get("messages")
+    if (
+        isinstance(messages, list)
+        and len(messages) == 2
+        and isinstance(messages[0], dict)
+        and isinstance(messages[1], dict)
+        and messages[0].get("role") == "system"
+        and messages[1].get("role") == "user"
+        and "strata_prefix" not in body_json
+    ):
+        sys_content = messages[0].get("content") or ""
+        if isinstance(sys_content, str) and len(sys_content) >= 256:
+            body_json["strata_prefix"] = {"messages": 1}
+            modified = True
+
+    return modified
+
+
 async def passthrough_to_strata(method: str, path: str, req: Optional[Request] = None):
     headers = dict(req.headers) if req else {}
     headers.pop("host", None)
@@ -1013,6 +1087,11 @@ async def passthrough_to_strata(method: str, path: str, req: Optional[Request] =
         try:
             body_json = json.loads(content)
             if isinstance(body_json, dict):
+                if path.endswith("chat/completions") and optimize_openai_passthrough_payload(body_json):
+                    content = json.dumps(body_json).encode("utf-8")
+                    for h_key in list(headers.keys()):
+                        if h_key.lower() == "content-length":
+                            headers.pop(h_key, None)
                 messages = body_json.get("messages")
         except Exception:
             body_json = None
@@ -1046,19 +1125,27 @@ async def passthrough_to_strata(method: str, path: str, req: Optional[Request] =
                             yield chunk
                         break
                 except Exception as e:
+                    err_msg = format_exc(e)
                     node.healthy = False
                     node.total_errors += 1
-                    node.last_error = str(e)
+                    node.last_error = err_msg
                     last_err = e
                     if not emitted_any and attempt_idx < len(candidates) - 1:
-                        logger.warning(f"SSE connect failed on {node.url} ({e}), failing over...")
+                        logger.warning(f"SSE connect failed on {node.url} ({err_msg}), failing over...")
                         continue
-                    raise
+                    logger.error(f"SSE stream error on {node.url}: {err_msg}")
+                    err_payload = json.dumps({"error": {"message": err_msg, "type": "bad_gateway", "code": 502}})
+                    yield f"data: {err_payload}\n\ndata: [DONE]\n\n".encode("utf-8")
+                    return
                 finally:
                     node.in_flight = max(0, node.in_flight - 1)
             else:
                 if last_err:
-                    raise last_err
+                    err_msg = format_exc(last_err)
+                    logger.error(f"All SSE backends failed: {err_msg}")
+                    err_payload = json.dumps({"error": {"message": err_msg, "type": "bad_gateway", "code": 502}})
+                    yield f"data: {err_payload}\n\ndata: [DONE]\n\n".encode("utf-8")
+                    return
 
         return StreamingResponse(
             sse_generator(),
@@ -1099,11 +1186,12 @@ async def passthrough_to_strata(method: str, path: str, req: Optional[Request] =
                 last_resp = resp
                 logger.warning(f"Passthrough backend {node.url} returned {resp.status_code}, failing over...")
         except Exception as e:
+            err_msg = format_exc(e)
             node.healthy = False
             node.total_errors += 1
-            node.last_error = str(e)
+            node.last_error = err_msg
             last_exc = e
-            logger.warning(f"Passthrough backend {node.url} failed ({e}), failing over...")
+            logger.warning(f"Passthrough backend {node.url} failed ({err_msg}), failing over...")
         finally:
             node.in_flight = max(0, node.in_flight - 1)
 
@@ -1114,7 +1202,16 @@ async def passthrough_to_strata(method: str, path: str, req: Optional[Request] =
             media_type=last_resp.headers.get("content-type"),
             headers={"X-Strata-Backend": used_node.url},
         )
-    raise last_exc or RuntimeError("No Strata backends available")
+    return JSONResponse(
+        status_code=502,
+        content={
+            "error": {
+                "message": f"All inference backends unavailable: {format_exc(last_exc) if last_exc else 'no backends configured'}",
+                "type": "bad_gateway",
+                "code": 502,
+            }
+        },
+    )
 
 
 def main():
