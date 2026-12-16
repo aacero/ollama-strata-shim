@@ -1,5 +1,7 @@
 # ollama-strata-shim
 
+[![Blog](https://img.shields.io/badge/Blog-The%20Lapsed%20Academic's%20Workbench-58a6ff)](https://aacero.github.io/blog/)
+
 A lightweight, high-performance API proxy that translates native **Ollama REST API** endpoints (`/api/tags`, `/api/version`, `/api/show`, `/api/chat`, `/api/generate`) into standard **OpenAI Chat Completions** (`/v1/chat/completions`, `/v1/models`).
 
 Originally built to connect mobile apps, PWAs, and local tools expecting an Ollama daemon (such as [SciREPL](https://github.com/s243a/SciREPL), Open WebUI, and IDE extensions) to [Strata](https://github.com/Niko1221/Strata), `llama-server`, or `vLLM` without running multiple inference engines simultaneously.
