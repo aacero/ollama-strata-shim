@@ -1,6 +1,17 @@
-# ollama-strata-shim
+<div align="center">
+  <a href="https://aacero.github.io/blog/">
+    <img src="docs/media/la-owl.png" alt="The Lapsed Academic's Workbench" width="200">
+  </a>
 
-[![Blog](https://img.shields.io/badge/Blog-The%20Lapsed%20Academic's%20Workbench-58a6ff)](https://aacero.github.io/blog/)
+  <h1>ollama-strata-shim</h1>
+
+  <p>Lightweight Ollama-to-OpenAI/Strata API proxy with KV affinity, auto-failover, tool calling &amp; Chromium PNA support</p>
+
+  <p>
+    <a href="LICENSE"><img src="https://img.shields.io/badge/license-MIT-3fb950" alt="License: MIT"></a>
+    <a href="https://aacero.github.io/blog/"><img src="https://img.shields.io/badge/Blog-The%20Lapsed%20Academic's%20Workbench-58a6ff" alt="Blog"></a>
+  </p>
+</div>
 
 A lightweight, high-performance API proxy that translates native **Ollama REST API** endpoints (`/api/tags`, `/api/version`, `/api/show`, `/api/chat`, `/api/generate`) into standard **OpenAI Chat Completions** (`/v1/chat/completions`, `/v1/models`).
 
